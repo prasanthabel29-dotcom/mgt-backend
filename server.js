@@ -11,11 +11,25 @@ const nodemailer = require("nodemailer");
 const app = express();
 const contactStore = [];
 
+const PORT = Number(process.env.PORT || 5002);
+const HOST = process.env.HOST || "0.0.0.0";
+const BASE_URL =
+  process.env.BASE_URL || `http://localhost:${PORT}`;
+
+const allowedOrigins = (process.env.FRONTEND_URL || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 /* =========================
    MIDDLEWARE
 ========================= */
 
-app.use(cors());
+app.use(
+  cors({
+    origin: allowedOrigins.length ? allowedOrigins : true,
+  })
+);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -23,10 +37,7 @@ app.use(express.urlencoded({ extended: true }));
    UPLOADS FOLDER
 ========================= */
 
-app.use(
-  "/uploads",
-  express.static("uploads")
-);
+app.use("/uploads", express.static("uploads"));
 
 if (!fs.existsSync("uploads")) {
   fs.mkdirSync("uploads");
@@ -37,41 +48,58 @@ if (!fs.existsSync("uploads")) {
 ========================= */
 
 const storage = multer.diskStorage({
-
   destination: (req, file, cb) => {
     cb(null, "uploads/");
   },
-
   filename: (req, file, cb) => {
-    cb(
-      null,
-      Date.now() +
-      path.extname(file.originalname)
-    );
+    cb(null, Date.now() + path.extname(file.originalname));
   },
 });
 
-const upload = multer({
-  storage,
-});
+const upload = multer({ storage });
 
 /* =========================
    DATABASE
 ========================= */
 
-const pool = new Pool({
-  user: process.env.DB_USER || "postgres",
-  host: process.env.DB_HOST || "localhost",
-  database: process.env.DB_NAME || "postgres",
-  password: process.env.DB_PASSWORD || "",
-  port: Number(process.env.DB_PORT || 5432),
-});
+const pool = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+    })
+  : new Pool({
+      user: process.env.DB_USER || "postgres",
+      host: process.env.DB_HOST || "localhost",
+      database: process.env.DB_NAME || "postgres",
+      password: process.env.DB_PASSWORD || "",
+      port: Number(process.env.DB_PORT || 5432),
+      ssl:
+        process.env.DB_SSL === "true"
+          ? { rejectUnauthorized: false }
+          : false,
+    });
+
+const initDatabase = async () => {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS contact (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      phone TEXT,
+      message TEXT,
+      resume TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+};
 
 /* =========================
    MAIL CONFIG
 ========================= */
 
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "contactus@majestyglobaltechnologies.com";
+const ADMIN_EMAIL =
+  process.env.ADMIN_EMAIL ||
+  "contactus@majestyglobaltechnologies.com";
 
 const transporter = nodemailer.createTransport({
   service: process.env.SMTP_SERVICE || "gmail",
@@ -138,325 +166,187 @@ async function sendMailSafe(message) {
    ADMIN LOGIN
 ========================= */
 
-app.post(
-  "/api/admin/login",
+app.post("/api/admin/login", (req, res) => {
+  const { email, password } = req.body;
 
-  (req, res) => {
-
-    const {
-      email,
-      password,
-    } = req.body;
-
-    if (
-      email === "admin@gmail.com" &&
-      password === "1234"
-    ) {
-
-      return res.json({
-        success: true,
-        token: "admin-token",
-      });
-    }
-
-    res.status(401).json({
-      success: false,
+  if (
+    email === (process.env.ADMIN_LOGIN_EMAIL || "admin@gmail.com") &&
+    password === (process.env.ADMIN_LOGIN_PASSWORD || "1234")
+  ) {
+    return res.json({
+      success: true,
+      token: "admin-token",
     });
   }
-);
+
+  res.status(401).json({
+    success: false,
+  });
+});
 
 /* =========================
    CONTACT FORM
 ========================= */
 
-app.post(
-  "/api/contact",
-  upload.single("resume"),
+app.post("/api/contact", upload.single("resume"), async (req, res) => {
+  try {
+    const { name, email, phone, message } = req.body;
+    const file = req.file ? req.file.filename : null;
 
-  async (req, res) => {
+    const persistResult = await persistContact({
+      name,
+      email,
+      phone,
+      message,
+      file,
+    });
 
-    try {
+    const adminMailSent = await sendMailSafe({
+      from: process.env.SMTP_USER || "no-reply@example.com",
+      to: ADMIN_EMAIL,
+      subject: "New Contact Form Submission",
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 650px; margin: auto; padding: 30px;">
+          <h2 style="color:#2563eb;">New Contact Received</h2>
+          <p><b>Name:</b> ${name}</p>
+          <p><b>Email:</b> ${email}</p>
+          <p><b>Phone:</b> ${phone}</p>
+          <p><b>Message:</b> ${message}</p>
+          ${
+            file
+              ? `<p><a href="${BASE_URL}/uploads/${file}">Download Resume</a></p>`
+              : "<p>No Resume Uploaded</p>"
+          }
+        </div>
+      `,
+    });
 
-      const {
-        name,
-        email,
-        phone,
-        message,
-      } = req.body;
+    const autoReplySent = await sendMailSafe({
+      from: process.env.SMTP_USER || "no-reply@example.com",
+      to: email,
+      subject: "Thank You For Contacting Us",
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 30px;">
+          <h2 style="color:#2563eb;">Hello ${name}</h2>
+          <p>Thank you for your interest. We will reach you soon!</p>
+          <p>Thanks,<br /><b>MGT Admin</b></p>
+        </div>
+      `,
+    });
 
-      const file =
-        req.file
-          ? req.file.filename
-          : null;
-
-      /* =====================
-         SAVE DATABASE / FALLBACK
-      ===================== */
-
-      const persistResult = await persistContact({
-        name,
-        email,
-        phone,
-        message,
-        file,
-      });
-
-      /* =====================
-         ADMIN MAIL
-      ===================== */
-
-      const adminMailSent = await sendMailSafe({
-        from: process.env.SMTP_USER || "no-reply@example.com",
-        to: ADMIN_EMAIL,
-        subject: "🚨 New Contact Form Submission",
-        html: `
-          <div style="
-            font-family: Arial, sans-serif;
-            max-width: 650px;
-            margin: auto;
-            padding: 30px;
-            background: #f9fafb;
-            border-radius: 12px;
-            border: 1px solid #e5e7eb;
-            line-height: 1.8;
-          ">
-
-            <h2 style="
-              color:#2563eb;
-              margin-bottom:20px;
-            ">
-              New Contact Received
-            </h2>
-
-            <p>
-              <b>Name:</b>
-              ${name}
-            </p>
-
-            <p>
-              <b>Email:</b>
-              ${email}
-            </p>
-
-            <p>
-              <b>Phone:</b>
-              ${phone}
-            </p>
-
-            <p>
-              <b>Message:</b>
-              ${message}
-            </p>
-
-            ${
-              file
-                ? `
-                  <p style="margin-top:20px;">
-                    <a
-                      href="http://localhost:5000/uploads/${file}"
-                      style="
-                        color:#2563eb;
-                        text-decoration:none;
-                        font-weight:bold;
-                      "
-                    >
-                      Download Resume
-                    </a>
-                  </p>
-                `
-                : `
-                  <p>
-                    No Resume Uploaded
-                  </p>
-                `
-            }
-
-          </div>
-        `,
-      });
-
-      /* =====================
-         AUTO REPLY USER MAIL
-      ===================== */
-
-      const autoReplySent = await sendMailSafe({
-        from: process.env.SMTP_USER || "no-reply@example.com",
-        to: email,
-        subject: "Thank You For Contacting Us",
-        html: `
-          <div style="
-            font-family: Arial, sans-serif;
-            max-width: 600px;
-            margin: auto;
-            padding: 30px;
-            border: 1px solid #e5e7eb;
-            border-radius: 12px;
-            background: #f9fafb;
-            line-height: 1.8;
-          ">
-
-            <h2 style="
-              color: #2563eb;
-              margin-bottom: 20px;
-            ">
-              Hello ${name}
-            </h2>
-
-            <p style="
-              font-size: 16px;
-              color: #374151;
-            ">
-              Thank you for your interest.
-              We will reach you soon!
-            </p>
-
-            <br />
-
-            <p style="
-              font-size: 16px;
-              color: #111827;
-            ">
-              Thanks,
-              <br />
-              <b>MGT Admin</b>
-            </p>
-
-          </div>
-        `,
-      });
-
-      res.json({
-        success: true,
-        storage: persistResult.stored,
-        adminMailSent,
-        autoReplySent,
-      });
-
-    } catch (err) {
-
-      console.log(err);
-
-      res.status(500).json({
-        success: false,
-      });
-    }
+    res.json({
+      success: true,
+      storage: persistResult.stored,
+      adminMailSent,
+      autoReplySent,
+    });
+  } catch (err) {
+    console.log(err);
+    res.status(500).json({
+      success: false,
+    });
   }
-);
+});
 
 /* =========================
    GET CONTACTS
 ========================= */
 
-app.get(
-  "/api/contacts",
+app.get("/api/contacts", async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT *
+      FROM contact
+      ORDER BY id DESC
+    `);
 
-  async (req, res) => {
+    res.json(result.rows);
+  } catch (err) {
+    console.warn(
+      "Database unavailable while reading contacts; returning in-memory queue.",
+      err.message
+    );
 
-    try {
-
-      const result =
-        await pool.query(
-          `
-          SELECT *
-          FROM contact
-          ORDER BY id DESC
-          `
-        );
-
-      res.json(
-        result.rows
-      );
-
-    } catch (err) {
-
-      console.warn(
-        "Database unavailable while reading contacts; returning in-memory queue.",
-        err.message
-      );
-
-      res.json(contactStore);
-    }
+    res.json(contactStore);
   }
-);
+});
 
 /* =========================
    DOWNLOAD FILE
 ========================= */
 
-app.get(
-  "/api/download/:file",
-
-  (req, res) => {
-
-    const filePath =
-      path.join(
-        __dirname,
-        "uploads",
-        req.params.file
-      );
-
-    res.download(filePath);
-  }
-);
+app.get("/api/download/:file", (req, res) => {
+  const filePath = path.join(__dirname, "uploads", req.params.file);
+  res.download(filePath);
+});
 
 /* =========================
    DELETE CONTACT
 ========================= */
 
-app.delete(
-  "/api/contact/:id",
+app.delete("/api/contact/:id", async (req, res) => {
+  try {
+    await pool.query(
+      `
+      DELETE FROM contact
+      WHERE id=$1
+      `,
+      [req.params.id]
+    );
 
-  async (req, res) => {
-
-    try {
-
-      await pool.query(
-        `
-        DELETE FROM contact
-        WHERE id=$1
-        `,
-        [req.params.id]
-      );
-
-      res.json({
-        success: true,
-      });
-
-    } catch (err) {
-
-      console.log(err);
-
-      res.status(500).json({
-        success: false,
-      });
-    }
+    res.json({
+      success: true,
+    });
+  } catch (err) {
+    console.log(err);
+    res.status(500).json({
+      success: false,
+    });
   }
-);
+});
+
+/* =========================
+   HEALTH CHECK
+========================= */
+
+app.get("/api/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.json({
+      success: true,
+      baseUrl: BASE_URL,
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: "Database connection failed",
+    });
+  }
+});
 
 /* =========================
    SERVER
 ========================= */
 
-const PORT = Number(process.env.PORT || 5002);
+initDatabase()
+  .then(() => {
+    app.listen(PORT, HOST, () => {
+      console.log("Database ready");
+      console.log("Server running");
+      console.log(BASE_URL);
+    }).on("error", (err) => {
+      if (err.code === "EADDRINUSE") {
+        console.error(
+          `Port ${PORT} is already in use. Stop the other app or run: PORT=${PORT} node server.js`
+        );
+      } else {
+        console.error(err);
+      }
 
-app.listen(PORT, "0.0.0.0", () => {
-
-  console.log(
-    "Server running 🚀"
-  );
-
-  console.log(
-    `http://localhost:${PORT}`
-  );
-}).on("error", (err) => {
-
-  if (err.code === "EADDRINUSE") {
-    console.error(
-      `Port ${PORT} is already in use. Stop the other app or run: PORT=5001 node server.js`
-    );
-  } else {
-    console.error(err);
-  }
-
-  process.exit(1);
-});
+      process.exit(1);
+    });
+  })
+  .catch((err) => {
+    console.error("Database init failed:", err.message);
+    process.exit(1);
+  });
